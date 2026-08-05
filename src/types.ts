@@ -15,6 +15,7 @@ export interface Product {
 export interface StockChange {
   productId: string;
   productName: string;
+  category?: string;
   oldStock: number;
   newStock: number;
 }

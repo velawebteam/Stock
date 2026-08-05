@@ -14,9 +14,10 @@ interface ConfirmationDialogProps {
   onConfirm: () => void;
   onCancel: () => void;
   isSaving: boolean;
+  location?: 'roulote' | 'casa';
 }
 
-export function ConfirmationDialog({ isOpen, changes, onConfirm, onCancel, isSaving }: ConfirmationDialogProps) {
+export function ConfirmationDialog({ isOpen, changes, onConfirm, onCancel, isSaving, location = 'roulote' }: ConfirmationDialogProps) {
   useEffect(() => {
     if (isOpen) {
       document.body.style.overflow = 'hidden';
@@ -62,22 +63,43 @@ export function ConfirmationDialog({ isOpen, changes, onConfirm, onCancel, isSav
               {changes.length === 0 ? (
                 <p className="text-center py-8 text-neutral-400 italic">Nenhuma alteração detectada.</p>
               ) : (
-                changes.map((change) => (
-                  <div key={change.productId} className="flex items-center justify-between p-3 bg-neutral-50 rounded-lg border border-neutral-100">
-                    <div>
-                      <span className="font-medium text-neutral-800">{change.productName}</span>
+                changes.map((change) => {
+                  const isMl = change.category === 'granizados' && change.productId !== 'granizado_base';
+                  const isFourBar = (
+                    change.category === 'smoothies' ||
+                    change.productId === 'ice' ||
+                    change.productId === 'fresh_strawberries' ||
+                    change.productId === 'fresh_watermelon' ||
+                    change.productId === 'fresh_mango' ||
+                    change.productId === 'fresh_melon' ||
+                    change.productId === 'lids'
+                  ) && location === 'roulote';
+                  const isCasaGeral = location === 'casa' && change.category === 'geral';
+
+                  const formatVal = (val: number) => {
+                    if (isMl) return `${val} ml`;
+                    if (isFourBar) return `${val} ${val === 1 ? 'barra' : 'barras'}`;
+                    if (isCasaGeral) return val.toLocaleString('pt-PT', { minimumFractionDigits: 0 });
+                    return val.toLocaleString('pt-PT', { minimumFractionDigits: 1 });
+                  };
+
+                  return (
+                    <div key={change.productId} className="flex items-center justify-between p-3 bg-neutral-50 rounded-lg border border-neutral-100">
+                      <div>
+                        <span className="font-medium text-neutral-800">{change.productName}</span>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span className="text-neutral-400 line-through text-sm">
+                          {formatVal(change.oldStock)}
+                        </span>
+                        <span className="text-neutral-400">→</span>
+                        <span className={`font-bold ${change.newStock > change.oldStock ? 'text-green-600' : 'text-red-600'}`}>
+                          {formatVal(change.newStock)}
+                        </span>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-3">
-                      <span className="text-neutral-400 line-through text-sm">
-                        {change.oldStock.toLocaleString('pt-PT', { minimumFractionDigits: 1 })}
-                      </span>
-                      <span className="text-neutral-400">→</span>
-                      <span className={`font-bold ${change.newStock > change.oldStock ? 'text-green-600' : 'text-red-600'}`}>
-                        {change.newStock.toLocaleString('pt-PT', { minimumFractionDigits: 1 })}
-                      </span>
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
