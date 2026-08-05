@@ -4,6 +4,7 @@
  */
 
 import { useState, useEffect, useMemo, useRef, TouchEvent } from 'react';
+import { io, Socket } from 'socket.io-client';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Package, 
@@ -116,26 +117,66 @@ export default function App() {
     scrollToTop();
   };
 
-  // Load data from localStorage on mount and when location changes
+  const socketRef = useRef<Socket | null>(null);
+
+  // Initialize Socket.io connection and initial fetch
   useEffect(() => {
-    setIsLoading(true);
+    // 1. Load initial local cache fast while connecting
     const rouloteData = loadLocationProducts('roulote');
     const casaData = loadLocationProducts('casa');
     setRouloteProducts(rouloteData);
     setCasaProducts(casaData);
+    setDraftProducts(activeLocation === 'roulote' ? rouloteData : casaData);
+    setIsLoading(false);
 
-    const currentData = activeLocation === 'roulote' ? rouloteData : casaData;
-    setDraftProducts(currentData);
+    // 2. Connect via Socket.io for real-time instant sync
+    const socket = io();
+    socketRef.current = socket;
+
+    socket.on('stock_updated', (data: { roulote: Product[]; casa: Product[] }) => {
+      if (data && data.roulote && data.casa) {
+        setRouloteProducts(data.roulote);
+        setCasaProducts(data.casa);
+        localStorage.setItem(`${STORAGE_KEY_PREFIX}roulote`, JSON.stringify(data.roulote));
+        localStorage.setItem(`${STORAGE_KEY_PREFIX}casa`, JSON.stringify(data.casa));
+        setLastSync(new Date());
+      }
+    });
+
+    // 3. HTTP fetch fallback to sync on boot
+    fetch('/api/stock')
+      .then(res => res.json())
+      .then(data => {
+        if (data && data.roulote && data.casa) {
+          setRouloteProducts(data.roulote);
+          setCasaProducts(data.casa);
+          localStorage.setItem(`${STORAGE_KEY_PREFIX}roulote`, JSON.stringify(data.roulote));
+          localStorage.setItem(`${STORAGE_KEY_PREFIX}casa`, JSON.stringify(data.casa));
+          setLastSync(new Date());
+        }
+      })
+      .catch(err => {
+        console.warn('API fetch stock notice (offline/local fallback active):', err);
+      });
+
+    return () => {
+      socket.disconnect();
+    };
+  }, []);
+
+  // Synchronize draftProducts when location or active location stock changes
+  useEffect(() => {
+    const currentData = activeLocation === 'roulote' ? rouloteProducts : casaProducts;
+    if (!isEditing) {
+      setDraftProducts(currentData);
+    }
     
     if (activeLocation === 'casa' && activeCategory === 'granizados') {
       setActiveCategory('geral');
     }
 
-    setIsLoading(false);
-    setIsEditing(false); // Reset editing mode when switching locations
-    setLastSync(new Date());
     scrollToTop();
-  }, [activeLocation]);
+  }, [activeLocation, rouloteProducts, casaProducts, isEditing]);
 
   useEffect(() => {
     scrollToTop();
@@ -156,13 +197,25 @@ export default function App() {
     }));
   };
 
-  const handleToggleActive = (id: string) => {
+  const handleToggleActive = async (id: string) => {
     const toggle = (list: Product[]) => list.map(p => {
       if (p.id === id) {
         return { ...p, active: p.active === false ? true : false };
       }
       return p;
     });
+
+    const payload = { location: activeLocation, id };
+
+    if (socketRef.current?.connected) {
+      socketRef.current.emit('toggle_active', payload);
+    } else {
+      fetch('/api/stock/toggle-active', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }).catch(console.error);
+    }
 
     if (activeLocation === 'roulote') {
       setRouloteProducts(prev => {
@@ -232,8 +285,7 @@ export default function App() {
     if (activeLocation === 'casa') {
       const decreases = changes.filter(c => c.newStock < c.oldStock);
       if (decreases.length > 0) {
-        const rouloteData = loadLocationProducts('roulote');
-        setRouloteProductsForTransfer(rouloteData);
+        setRouloteProductsForTransfer(rouloteProducts);
         setIsTransferring(true);
         return;
       }
@@ -244,9 +296,24 @@ export default function App() {
 
   const handleSave = async () => {
     setIsSaving(true);
-    await new Promise(resolve => setTimeout(resolve, 600));
+    await new Promise(resolve => setTimeout(resolve, 300));
     
     try {
+      const payload = {
+        location: activeLocation,
+        products: draftProducts,
+      };
+
+      if (socketRef.current?.connected) {
+        socketRef.current.emit('update_stock', payload);
+      } else {
+        await fetch('/api/stock/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      }
+
       localStorage.setItem(`${STORAGE_KEY_PREFIX}${activeLocation}`, JSON.stringify(draftProducts));
       if (activeLocation === 'roulote') {
         setRouloteProducts(draftProducts);
@@ -258,7 +325,7 @@ export default function App() {
       setLastSync(new Date());
     } catch (error) {
       console.error('Save error:', error);
-      alert('Erro ao guardar alterações localmente.');
+      alert('Erro ao guardar alterações.');
     } finally {
       setIsSaving(false);
     }
@@ -266,17 +333,14 @@ export default function App() {
 
   const confirmTransfer = async (transferToRoulote: boolean) => {
     setIsSaving(true);
-    await new Promise(resolve => setTimeout(resolve, 800));
+    await new Promise(resolve => setTimeout(resolve, 400));
 
     try {
-      // 1. Save Casa changes (decreases)
-      localStorage.setItem(`${STORAGE_KEY_PREFIX}casa`, JSON.stringify(draftProducts));
-      setCasaProducts(draftProducts);
+      let updatedRoulote = rouloteProductsForTransfer;
 
-      // 2. If transfer is requested, update Roulote too
       if (transferToRoulote) {
         const decreases = changes.filter(c => c.newStock < c.oldStock);
-        const updatedRoulote = rouloteProductsForTransfer.map(p => {
+        updatedRoulote = rouloteProductsForTransfer.map(p => {
           const change = decreases.find(d => d.productId === p.id);
           if (change) {
             const delta = change.oldStock - change.newStock;
@@ -284,6 +348,27 @@ export default function App() {
           }
           return p;
         });
+      }
+
+      const payload = {
+        casaProducts: draftProducts,
+        rouloteProducts: updatedRoulote,
+      };
+
+      if (socketRef.current?.connected) {
+        socketRef.current.emit('transfer_stock', payload);
+      } else {
+        await fetch('/api/stock/transfer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      }
+
+      localStorage.setItem(`${STORAGE_KEY_PREFIX}casa`, JSON.stringify(draftProducts));
+      setCasaProducts(draftProducts);
+
+      if (transferToRoulote) {
         localStorage.setItem(`${STORAGE_KEY_PREFIX}roulote`, JSON.stringify(updatedRoulote));
         setRouloteProducts(updatedRoulote);
       }
@@ -298,8 +383,20 @@ export default function App() {
     }
   };
 
-  const resetToInitial = () => {
+  const resetToInitial = async () => {
     if (confirm(`Tem a certeza que deseja repor o stock inicial de ${activeLocation === 'roulote' ? 'Roulote' : 'Casa'}? Todos os dados atuais deste local serão perdidos.`)) {
+      const payload = { location: activeLocation };
+
+      if (socketRef.current?.connected) {
+        socketRef.current.emit('reset_stock', payload);
+      } else {
+        fetch('/api/stock/reset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }).catch(console.error);
+      }
+
       localStorage.removeItem(`${STORAGE_KEY_PREFIX}${activeLocation}`);
       if (activeLocation === 'roulote') {
         setRouloteProducts(INITIAL_PRODUCTS);
